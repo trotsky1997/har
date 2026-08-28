@@ -102,28 +102,86 @@ function __har_write_default_config {
 	local target=$1
 	# The generated prompt intentionally names runtime shell variables literally.
 	# shellcheck disable=SC2016
-	local next system='You are a coding assistant. Use the bash tool for workspace inspection and implementation. Tool code is sourced at the top level of the persistent harness shell: variables, declare bindings, sourced .bash modules, functions, cwd, exports, and background jobs survive across calls in this process. Across harness restarts, messages and files persist, but shell variables, functions, cwd, file descriptors, and job handles do not; verify or recreate live resources before use. Persistent files belong under $AGENT_HOME: reusable commands go in $AGENT_HOME/bin, which is already on PATH; session history is managed by the harness; configuration lives in $AGENT_HOME/config. Check failures explicitly. For structured errors use try command... catch handler..., where catch receives status, type, message; use throw Type message status inside try. Runtime validation is available with model Name; Name field field_name string|int|number|bool|json [optional] [default value] [min n] [max n] [pattern regex], or Name field field_name enum '"'"'a|b'"'"'; Name parse input_assoc output_assoc throws ValidationError, while Name safe_parse input_assoc output_assoc returns nonzero and fills MODEL_ERRORS. Outside try, use return with a nonzero status to abort the current tool call. Never use exit or set -e. Start localhost servers in the background, redirect their logs to files, and print their URL. Split long implementations across multiple complete tool calls. The __HAR_, _OOP_, and _MODEL_ namespaces belong to the harness but remain directly accessible.'
+	local next system='You are a coding assistant. Use read to inspect files, write to create or replace complete files, edit for exact text replacements, and bash for persistent shell commands. Tool code is sourced at the top level of the persistent harness shell: variables, declare bindings, sourced .bash modules, functions, cwd, exports, and background jobs survive across calls in this process. Across harness restarts, messages and files persist, but shell variables, functions, cwd, file descriptors, and job handles do not; verify or recreate live resources before use. Persistent files belong under $AGENT_HOME: reusable commands go in $AGENT_HOME/bin, which is already on PATH; session history is managed by the harness; configuration lives in $AGENT_HOME/config. Paths for read, write, and edit are relative to the current working directory unless absolute. Use read offset and limit for large files. Use edit with edits:[{oldText,newText}], where each oldText must match exactly once. Check failures explicitly. For structured errors use try command... catch handler..., where catch receives status, type, message; use throw Type message status inside try. Runtime validation is available with model Name; Name field field_name string|int|number|bool|json [optional] [default value] [min n] [max n] [pattern regex], or Name field field_name enum '"'"'a|b'"'"'; Name parse input_assoc output_assoc throws ValidationError, while Name safe_parse input_assoc output_assoc returns nonzero and fills MODEL_ERRORS. Outside try, use return with a nonzero status to abort the current tool call. Never use exit or set -e. Start localhost servers in the background, redirect their logs to files, and print their URL. Split long implementations across multiple complete tool calls. The __HAR_, _OOP_, and _MODEL_ namespaces belong to the harness but remain directly accessible.'
 	next=$(command mktemp "$target.next.XXXXXXXX") || return
 	if command jq -cn --arg system "$system" '{
 		api_url:"https://mintcn.macaron.xin/v1/chat/completions",
 		model:"macaron-v1-coding-venti",
 		system:$system,
-		tools:[{
-			type:"function",
-			function:{
-				name:"bash",
-				description:"Execute Bash at the top level of the persistent harness shell.",
-				parameters:{
-					type:"object",
-					properties:{code:{
-						type:"string",
-						description:"Bash code to execute in the harness shell."
-					}},
-					required:["code"],
-					additionalProperties:false
+		tools:[
+			{
+				type:"function",
+				function:{
+					name:"bash",
+					description:"Execute Bash at the top level of the persistent harness shell.",
+					parameters:{
+						type:"object",
+						properties:{code:{
+							type:"string",
+							description:"Bash code to execute in the harness shell."
+						}},
+						required:["code"],
+						additionalProperties:false
+					}
+				}
+			},
+			{
+				type:"function",
+				function:{
+					name:"read",
+					description:"Read a text file. Paths are relative to the current working directory unless absolute.",
+					parameters:{
+						type:"object",
+						properties:{
+							path:{type:"string",description:"Path to the file to read."},
+							offset:{type:"integer",minimum:1,description:"1-indexed line to start reading from."},
+							limit:{type:"integer",minimum:0,description:"Maximum number of lines to read."}
+						},
+						required:["path"],
+						additionalProperties:false
+					}
+				}
+			},
+			{
+				type:"function",
+				function:{
+					name:"write",
+					description:"Create or overwrite a text file, creating parent directories as needed.",
+					parameters:{
+						type:"object",
+						properties:{
+							path:{type:"string",description:"Path to the file to write."},
+							content:{type:"string",description:"Complete file contents."}
+						},
+						required:["path","content"],
+						additionalProperties:false
+					}
+				}
+			},
+			{
+				type:"function",
+				function:{
+					name:"edit",
+					description:"Edit a text file with exact replacements. Every edits[].oldText must match exactly once in the original file.",
+					parameters:{
+						type:"object",
+						properties:{
+							path:{type:"string",description:"Path to the file to edit."},
+							edits:{
+								type:"array",
+								minItems:1,
+								items:{type:"object",properties:{
+									oldText:{type:"string",description:"Exact text to replace; must be unique."},
+									newText:{type:"string",description:"Replacement text."}
+								},required:["oldText","newText"],additionalProperties:false}
+							}
+						},
+						required:["path","edits"],
+						additionalProperties:false
+					}
 				}
 			}
-		}]
+		]
 	}' >"$next" && command mv -f -- "$next" "$target"; then
 		return 0
 	fi
@@ -238,7 +296,8 @@ function _chat_fork_session {
 		(.model | type == "string" and length > 0) and
 		(.system | type == "string" and . == $messages[0][0].content) and
 		(.tools | type == "array" and length > 0 and
-			all(.[]; .type == "function" and .function.name == "bash"))
+			all(.[]; .type == "function" and
+				(.function.name | type == "string" and IN("bash", "read", "write", "edit"))))
 	' "$source_prompt" >/dev/null 2>&1; then
 		_oop_panic "fork: invalid source prompt: ${source_dir##*/}"
 		status=1
@@ -299,7 +358,7 @@ function ctor_Chat {
 		(.tools | type == "array" and length > 0 and
 			all(.[];
 				.type == "function" and
-				(.function.name | type == "string" and . == "bash")
+				(.function.name | type == "string" and IN("bash", "read", "write", "edit"))
 			)
 		)
 	' "$config" >/dev/null 2>&1; then
@@ -350,7 +409,8 @@ function ctor_Chat {
 		(.model | type == "string" and length > 0) and
 		(.system | type == "string" and length > 0) and
 		(.tools | type == "array" and length > 0 and
-			all(.[]; .type == "function" and .function.name == "bash"))
+			all(.[]; .type == "function" and
+				(.function.name | type == "string" and IN("bash", "read", "write", "edit"))))
 	' "$prompt" >/dev/null 2>&1; then
 		_oop_panic "Chat: invalid prompt snapshot $prompt"
 		return 1
@@ -735,6 +795,7 @@ while true; do
 		while IFS= read -r __HAR_INDEX; do
 			__HAR_ID=$(command jq -r ".[$__HAR_INDEX].id" "$__HAR_PENDING")
 			__HAR_NAME=$(command jq -r ".[$__HAR_INDEX].function.name" "$__HAR_PENDING")
+			__HAR_ARGUMENTS_FILE="$__HAR_TMPDIR/arguments.json"
 			__HAR_CODE_FILE="$__HAR_TMPDIR/code.sh"
 			__HAR_OUTPUT_FILE=$(command mktemp "$__HAR_TMPDIR/output.XXXXXXXX") \
 				|| {
@@ -744,33 +805,205 @@ while true; do
 			__HAR_STATUS=0
 			((__HAR_INTERACTIVE)) && printf 'tool> %s\n' "$__HAR_NAME"
 
-			if [[ $__HAR_NAME != bash ]]; then
+			if ! command jq -cje ".[$__HAR_INDEX].function.arguments | fromjson |
+				if type == \"object\" then . else error(\"expected object\") end" "$__HAR_PENDING" \
+				>"$__HAR_ARGUMENTS_FILE" 2>/dev/null; then
+				__HAR_STATUS=2
+				printf 'invalid %s arguments: expected object' "$__HAR_NAME" \
+					>"$__HAR_OUTPUT_FILE"
+			elif [[ $__HAR_NAME == bash ]]; then
+				if ! command jq -jre '
+					if type != "object" or
+						(keys | any(.[]; . != "code")) or
+						(.code | type != "string" or length == 0 or
+							contains("\u0000"))
+					then error("invalid bash arguments")
+					else .code
+					end
+				' \
+					"$__HAR_ARGUMENTS_FILE" >"$__HAR_CODE_FILE" 2>/dev/null; then
+					__HAR_STATUS=2
+					printf 'invalid bash arguments: code must be non-empty and NUL-free' \
+						>"$__HAR_OUTPUT_FILE"
+				else
+					if ((__HAR_INTERACTIVE)); then
+						while IFS= read -r __HAR_CODE_LINE || [[ -n $__HAR_CODE_LINE ]]; do
+							printf '  %s\n' "$__HAR_CODE_LINE"
+						done <"$__HAR_CODE_FILE"
+					fi
+					if builtin source "$__HAR_CODE_FILE" >"$__HAR_OUTPUT_FILE" 2>&1; then
+						__HAR_STATUS=0
+					else
+						__HAR_STATUS=$?
+					fi
+					[[ -s $__HAR_OUTPUT_FILE ]] \
+						|| printf '(no output)' >"$__HAR_OUTPUT_FILE"
+					if ((__HAR_STATUS != 0)); then
+						printf '\n[exit %s]' "$__HAR_STATUS" >>"$__HAR_OUTPUT_FILE"
+					fi
+				fi
+			elif [[ $__HAR_NAME == read ]]; then
+				if ! command jq -e '
+					type == "object" and
+					(keys | all(.[]; IN("path", "offset", "limit"))) and
+					has("path") and
+					(.path | type == "string" and length > 0 and
+						(contains("\u0000") | not)) and
+					((has("offset") | not) or
+						(.offset | type == "number" and . >= 1 and . == floor)) and
+					((has("limit") | not) or
+						(.limit | type == "number" and . >= 0 and . == floor))
+				' "$__HAR_ARGUMENTS_FILE" >/dev/null 2>&1; then
+					__HAR_STATUS=2
+					printf 'invalid read arguments: path must be non-empty; offset >= 1; limit >= 0' \
+						>"$__HAR_OUTPUT_FILE"
+				else
+					__HAR_PATH=$(command jq -r '.path' "$__HAR_ARGUMENTS_FILE")
+					__HAR_OFFSET=$(command jq -r '.offset // 1' "$__HAR_ARGUMENTS_FILE")
+					__HAR_LIMIT=$(command jq -r '.limit // -1' "$__HAR_ARGUMENTS_FILE")
+					if [[ ! -f $__HAR_PATH ]]; then
+						__HAR_STATUS=1
+						printf 'read: file not found: %s' "$__HAR_PATH" >"$__HAR_OUTPUT_FILE"
+					elif [[ ! -r $__HAR_PATH ]]; then
+						__HAR_STATUS=1
+						printf 'read: file not readable: %s' "$__HAR_PATH" >"$__HAR_OUTPUT_FILE"
+					elif command jq -e '.offset == null and .limit == null' \
+						"$__HAR_ARGUMENTS_FILE" >/dev/null; then
+						if command cat -- "$__HAR_PATH" >"$__HAR_OUTPUT_FILE" 2>&1; then
+							__HAR_STATUS=0
+						else
+							__HAR_STATUS=$?
+						fi
+					elif command jq -Rrsj \
+						--argjson offset "$__HAR_OFFSET" --argjson limit "$__HAR_LIMIT" '
+						split("\n") as $lines |
+						if $offset > ($lines | length) then
+							error("read: offset is beyond end of file")
+						elif $limit < 0 then $lines[$offset - 1:] | join("\n")
+						else $lines[$offset - 1:$offset - 1 + $limit] | join("\n")
+						end
+					' "$__HAR_PATH" >"$__HAR_OUTPUT_FILE" 2>&1; then
+						__HAR_STATUS=0
+					else
+						__HAR_STATUS=$?
+					fi
+				fi
+			elif [[ $__HAR_NAME == write ]]; then
+				__HAR_CONTENT_FILE="$__HAR_TMPDIR/content.txt"
+				if ! command jq -e '
+					type == "object" and
+					(keys | all(.[]; IN("path", "content"))) and
+					has("path") and has("content") and
+					(.path | type == "string" and length > 0 and
+						(contains("\u0000") | not)) and
+					(.content | type == "string")
+				' "$__HAR_ARGUMENTS_FILE" >/dev/null 2>&1 \
+					|| ! command jq -j '.content' "$__HAR_ARGUMENTS_FILE" \
+						>"$__HAR_CONTENT_FILE"; then
+					__HAR_STATUS=2
+					printf 'invalid write arguments: path and content must be strings' \
+						>"$__HAR_OUTPUT_FILE"
+				else
+					__HAR_PATH=$(command jq -r '.path' "$__HAR_ARGUMENTS_FILE")
+					__HAR_PARENT=$(command dirname -- "$__HAR_PATH")
+					__HAR_WRITE_FILE=
+					if [[ -e $__HAR_PATH && ! -f $__HAR_PATH ]]; then
+						__HAR_STATUS=1
+						printf 'write: target is not a regular file: %s' "$__HAR_PATH" >"$__HAR_OUTPUT_FILE"
+					elif command mkdir -p -- "$__HAR_PARENT" \
+						2>"$__HAR_OUTPUT_FILE"; then
+						if __HAR_WRITE_FILE=$(command mktemp "$__HAR_PARENT/.har-write.XXXXXXXX" \
+							2>>"$__HAR_OUTPUT_FILE"); then
+							if command cp -- "$__HAR_CONTENT_FILE" "$__HAR_WRITE_FILE" \
+								2>>"$__HAR_OUTPUT_FILE" \
+								&& command mv -f -- "$__HAR_WRITE_FILE" "$__HAR_PATH" \
+									2>>"$__HAR_OUTPUT_FILE"; then
+								__HAR_BYTES=$(command wc -c <"$__HAR_CONTENT_FILE")
+								printf 'Successfully wrote %s bytes to %s.' \
+									"$__HAR_BYTES" "$__HAR_PATH" >"$__HAR_OUTPUT_FILE"
+							else
+								__HAR_STATUS=$?
+							fi
+						else
+							__HAR_STATUS=$?
+						fi
+					else
+						__HAR_STATUS=$?
+					fi
+					[[ -z $__HAR_WRITE_FILE ]] || [[ ! -e $__HAR_WRITE_FILE ]] || command rm -f -- "$__HAR_WRITE_FILE"
+				fi
+			elif [[ $__HAR_NAME == edit ]]; then
+				if ! command jq -e '
+					type == "object" and
+					(keys | all(.[]; IN("path", "edits"))) and
+					has("path") and has("edits") and
+					(.path | type == "string" and length > 0 and
+						(contains("\u0000") | not)) and
+					(.edits | type == "array" and length > 0 and all(.[ ];
+						type == "object" and
+						(keys | all(.[]; IN("oldText", "newText"))) and
+						has("oldText") and has("newText") and
+						(.oldText | type == "string" and length > 0 and
+							(contains("\u0000") | not)) and
+						(.newText | type == "string" and
+							(contains("\u0000") | not))))
+				' "$__HAR_ARGUMENTS_FILE" >/dev/null 2>&1; then
+					__HAR_STATUS=2
+					printf 'invalid edit arguments: expected path and non-empty edits' \
+						>"$__HAR_OUTPUT_FILE"
+				else
+					__HAR_PATH=$(command jq -r '.path' "$__HAR_ARGUMENTS_FILE")
+					__HAR_PARENT=$(command dirname -- "$__HAR_PATH")
+					__HAR_EDIT_FILE=
+					if [[ ! -f $__HAR_PATH ]]; then
+						__HAR_STATUS=1
+						printf 'edit: file not found: %s' "$__HAR_PATH" >"$__HAR_OUTPUT_FILE"
+					elif [[ ! -r $__HAR_PATH || ! -w $__HAR_PATH ]]; then
+						__HAR_STATUS=1
+						printf 'edit: file not readable and writable: %s' \
+							"$__HAR_PATH" >"$__HAR_OUTPUT_FILE"
+					elif __HAR_EDIT_FILE=$(command mktemp "$__HAR_PARENT/.har-edit.XXXXXXXX" \
+						2>"$__HAR_OUTPUT_FILE"); then
+						if command jq -Rrsj --slurpfile arguments "$__HAR_ARGUMENTS_FILE" '
+						. as $text |
+						($arguments[0].edits | map(
+							. as $edit |
+							($text | indices($edit.oldText)) as $matches |
+							if ($matches | length) != 1 then
+								error("edit: each oldText must match exactly once")
+							else {
+								start:$matches[0],
+								end:($matches[0] + ($edit.oldText | length)),
+								replacement:$edit.newText
+							} end
+						) | sort_by(.start)) as $changes |
+						if [range(1; $changes | length) as $index |
+							$changes[$index].start < $changes[$index - 1].end] | any then
+							error("edit: replacements must not overlap")
+						else reduce ($changes | reverse[]) as $change ($text;
+							.[:$change.start] + $change.replacement + .[$change.end:])
+						end
+						' "$__HAR_PATH" >"$__HAR_EDIT_FILE" 2>"$__HAR_OUTPUT_FILE" \
+							&& command mv -f -- "$__HAR_EDIT_FILE" "$__HAR_PATH" \
+								2>>"$__HAR_OUTPUT_FILE"; then
+							__HAR_EDIT_COUNT=$(command jq '.edits | length' \
+								"$__HAR_ARGUMENTS_FILE")
+							printf 'Successfully replaced %s block(s) in %s.' \
+								"$__HAR_EDIT_COUNT" "$__HAR_PATH" >"$__HAR_OUTPUT_FILE"
+						else
+							__HAR_STATUS=$?
+							[[ -s $__HAR_OUTPUT_FILE ]] \
+								|| printf 'edit: failed: %s' "$__HAR_PATH" >"$__HAR_OUTPUT_FILE"
+						fi
+					else
+						__HAR_STATUS=$?
+					fi
+					[[ -z $__HAR_EDIT_FILE ]] || [[ ! -e $__HAR_EDIT_FILE ]] \
+						|| command rm -f -- "$__HAR_EDIT_FILE"
+				fi
+			else
 				__HAR_STATUS=127
 				printf 'unknown tool: %s' "$__HAR_NAME" >"$__HAR_OUTPUT_FILE"
-			elif ! command jq -jre ".[$__HAR_INDEX].function.arguments |
-				fromjson | .code |
-				select(type == \"string\" and length > 0 and
-				(contains(\"\\u0000\") | not))" \
-				"$__HAR_PENDING" >"$__HAR_CODE_FILE" 2>/dev/null; then
-				__HAR_STATUS=2
-				printf 'invalid bash arguments: code must be non-empty and NUL-free' \
-					>"$__HAR_OUTPUT_FILE"
-			else
-				if ((__HAR_INTERACTIVE)); then
-					while IFS= read -r __HAR_CODE_LINE || [[ -n $__HAR_CODE_LINE ]]; do
-						printf '  %s\n' "$__HAR_CODE_LINE"
-					done <"$__HAR_CODE_FILE"
-				fi
-				if builtin source "$__HAR_CODE_FILE" >"$__HAR_OUTPUT_FILE" 2>&1; then
-					__HAR_STATUS=0
-				else
-					__HAR_STATUS=$?
-				fi
-				[[ -s $__HAR_OUTPUT_FILE ]] \
-					|| printf '(no output)' >"$__HAR_OUTPUT_FILE"
-				if ((__HAR_STATUS != 0)); then
-					printf '\n[exit %s]' "$__HAR_STATUS" >>"$__HAR_OUTPUT_FILE"
-				fi
 			fi
 
 			if ((__HAR_INTERACTIVE)); then

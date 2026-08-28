@@ -114,7 +114,8 @@ class Handler(BaseHTTPRequestHandler):
         Path(sys.argv[2], f"{request_number:04d}.json").write_bytes(body)
         payload = json.loads(body)
         assert "max_completion_tokens" not in payload
-        assert payload["tools"][0]["function"]["name"] == "bash"
+        tool_names = [tool["function"]["name"] for tool in payload["tools"]]
+        assert tool_names in (["bash"], ["bash", "read", "write", "edit"])
 
         messages = payload["messages"]
         tool_messages = [message for message in messages if message["role"] == "tool"]
@@ -215,6 +216,47 @@ while true; do sleep 1; done'''
                     {"choices": [{"delta": {"content": "return caught"}, "finish_reason": None}]},
                     {"choices": [{"delta": {}, "finish_reason": "stop"}]},
                 ]
+        elif prompt == "file tools":
+            if round_number == 0:
+                arguments = json.dumps(
+                    {"path": "nested/note.txt", "content": "alpha\nbeta\n"},
+                    separators=(",", ":"),
+                )
+                call = {"index": 0, "id": "write-call", "type": "function", "function": {"name": "write", "arguments": arguments}}
+                events = [{"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}]
+            elif round_number == 1:
+                assert tool_messages[-1]["content"] == "Successfully wrote 11 bytes to nested/note.txt."
+                arguments = json.dumps(
+                    {"path": "nested/note.txt", "offset": 2, "limit": 1},
+                    separators=(",", ":"),
+                )
+                call = {"index": 0, "id": "read-call", "type": "function", "function": {"name": "read", "arguments": arguments}}
+                events = [{"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}]
+            elif round_number == 2:
+                assert tool_messages[-1]["content"] == "beta"
+                arguments = json.dumps(
+                    {"path": "nested/note.txt", "edits": [{"oldText": "beta", "newText": "gamma"}]},
+                    separators=(",", ":"),
+                )
+                call = {"index": 0, "id": "edit-call", "type": "function", "function": {"name": "edit", "arguments": arguments}}
+                events = [{"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}]
+            elif round_number == 3:
+                assert tool_messages[-1]["content"] == "Successfully replaced 1 block(s) in nested/note.txt."
+                arguments = json.dumps({"path": "nested/note.txt"}, separators=(",", ":"))
+                call = {"index": 0, "id": "read-full-call", "type": "function", "function": {"name": "read", "arguments": arguments}}
+                events = [{"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}]
+            elif round_number == 4:
+                assert tool_messages[-1]["content"] == "alpha\ngamma\n"
+                arguments = json.dumps(
+                    {"path": "nested/note.txt", "edits": [{"oldText": "missing", "newText": "bad"}]},
+                    separators=(",", ":"),
+                )
+                call = {"index": 0, "id": "edit-fail-call", "type": "function", "function": {"name": "edit", "arguments": arguments}}
+                events = [{"choices": [{"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls"}]}]
+            else:
+                assert round_number == 5
+                assert "edit: each oldText must match exactly once" in tool_messages[-1]["content"]
+                events = [{"choices": [{"delta": {"content": "file tools ok"}, "finish_reason": "stop"}]}]
         elif round_number == 35:
             events = [
                 {"choices": [{"delta": {"content": "persistent shell ok"}, "finish_reason": None}]},
@@ -401,6 +443,22 @@ command jq -e '
 [[ -f $tmp/agent/session/history/prompt.json ]]
 [[ -d $tmp/agent/bin ]]
 
+mkdir "$tmp/file-work"
+output=$(
+	cd -- "$tmp/file-work"
+	printf 'file tools\n/exit\n' \
+		| MINTCN_API_KEY=test \
+			MINTCN_API_URL="http://127.0.0.1:$port" \
+			AGENT_HOME="$tmp/file-agent" \
+			"$root/chat.sh" file-tools
+)
+[[ $output == *'assistant> file tools ok'* ]]
+[[ $output != *'error>'* ]]
+[[ $(<"$tmp/file-work/nested/note.txt") == $'alpha\ngamma' ]]
+command jq -e '
+	[.[] | select(.role == "tool") | .content] | any(.[]; contains("beta"))
+' "$tmp/file-agent/session/file-tools/messages.json" >/dev/null
+
 command cp -- "$root/.agent/config/agent.json" "$tmp/cache-config.json"
 output=$(run_chat 'cache one' cache-stable "$tmp/cache-config.json")
 [[ $output == *'assistant> cache saved'* ]]
@@ -576,9 +634,11 @@ output=$(
 [[ -f $tmp/blank/.agent/session/blank/messages.json ]]
 [[ -f $tmp/blank/.agent/session/blank/prompt.json ]]
 [[ -d $tmp/blank/.agent/bin ]]
-command cmp \
-	<(command jq -S . "$root/.agent/config/agent.json") \
-	<(command jq -S . "$tmp/blank/.agent/config/agent.json")
+command jq -e '
+	.api_url == "https://mintcn.macaron.xin/v1/chat/completions" and
+	.model == "macaron-v1-coding-venti" and
+	(.tools | map(.function.name)) == ["bash", "read", "write", "edit"]
+' "$tmp/blank/.agent/config/agent.json" >/dev/null
 [[ ! -s $tmp/server.log ]] || {
 	cat "$tmp/server.log" >&2
 	exit 1
