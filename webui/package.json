@@ -1,0 +1,21 @@
+{
+  "name": "har-web",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "A browser UI for the har agent harness - pi-web's frontend, backed by har over an OpenAI-compatible endpoint.",
+  "license": "MIT",
+  "bin": {
+    "har-web": "server.mjs"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@jmfederico/pi-web": "^1.202608.2",
+    "ws": "^8.21.3"
+  }
+}
